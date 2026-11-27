@@ -124,13 +124,7 @@ impl Search {
 
     #[instrument(skip_all, level = Level::TRACE, name = "hydrate_from_db", fields(count = ids.len()))]
     async fn hydrate_from_db(&self, db: &Sqlite, ids: &[HistoryId]) -> Result<Vec<History>> {
-        let placeholders: Vec<String> = ids.iter().map(|id| format!("'{id}'")).collect();
-        let sql_query = format!(
-            "SELECT {} FROM history WHERE id IN ({})",
-            atuin_client::database::HISTORY_COLUMNS,
-            placeholders.join(",")
-        );
-        Ok(db.query_history(&sql_query).await?)
+        Ok(db.load_by_ids(ids).await?)
     }
 
     /// Tell the daemon to build the search index.

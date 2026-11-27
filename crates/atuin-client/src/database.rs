@@ -29,6 +29,7 @@ use crate::history::{
     AuthorKind, AuthorPattern, CommandRuns, HistoryId, HistoryStats, KNOWN_AGENTS, ShellSession,
     all_user_author_filter,
 };
+use crate::recent_store::{RecentStore, RecentWrite, advance_generation};
 
 #[derive(Clone)]
 pub struct Context {
@@ -124,6 +125,33 @@ impl Context {
     }
 }
 
+/// The SQL expression classifying a history row as an AI-agent command. Mirrors
+/// [`History::is_agent`]: a recorded kind wins, and without one a known agent name means
+/// an agent, unless the author is only the name it defaulted to — a NULL/blank author *is* only
+/// that name, so it is never an agent. A kind we don't recognise (written by a newer version)
+/// falls through to the name heuristic, exactly like [`AuthorKind::from_repr`] mapping it to
+/// `None` — and so does a NULL kind, because `NULL IN (...)` is not true.
+///
+/// Query filters and the recent-history store share this expression, so both always agree on
+/// which rows are user rows.
+pub(crate) fn is_agent_sql() -> String {
+    // The author as it defaulted from the hostname, when nothing set it explicitly.
+    let defaulted_expr = format!(
+        "CASE WHEN instr(hostname, ':') = 0 THEN hostname WHEN substr(hostname, instr(hostname, \
+         ':') + 1) = {unknown} THEN substr(hostname, 1, instr(hostname, ':') - 1) ELSE \
+         substr(hostname, instr(hostname, ':') + 1) END",
+        unknown = quote(UNKNOWN_USER),
+    );
+
+    format!(
+        "CASE WHEN author_kind IN ({kinds}) THEN author_kind = {agent} WHEN author IS NULL OR \
+         trim(author) = '' THEN 0 ELSE author IN ({names}) AND author <> {defaulted_expr} END",
+        kinds = AuthorKind::VARIANTS.iter().map(|kind| kind.as_u8()).join(", "),
+        agent = AuthorKind::Agent.as_u8(),
+        names = KNOWN_AGENTS.iter().map(quote).join(", "),
+    )
+}
+
 /// Each entry is OR'd: [`AuthorPattern::AllUser`] → not an agent, [`AuthorPattern::AllAgent`] → an
 /// agent, [`AuthorPattern::Name`] → exact match.
 fn apply_author_filter(sql: &mut SqlBuilder, authors: OrFilter<&[AuthorPattern]>) {
@@ -140,31 +168,9 @@ fn apply_author_filter(sql: &mut SqlBuilder, authors: OrFilter<&[AuthorPattern]>
         write!(f, "CASE WHEN author IS NULL OR trim(author) = '' THEN {user_expr} ELSE author END")
     });
 
-    let defaulted_expr = format!(
-        "CASE WHEN instr(hostname, ':') = 0 THEN hostname WHEN substr(hostname, instr(hostname, \
-         ':') + 1) = {unknown} THEN substr(hostname, 1, instr(hostname, ':') - 1) ELSE \
-         substr(hostname, instr(hostname, ':') + 1) END",
-        unknown = quote(UNKNOWN_USER),
-    );
-
-    // Mirrors [`History::is_agent`]: a recorded kind wins, and without one a known agent name means
-    // an agent, unless the author is only the name it defaulted to — a NULL/blank author *is* only
-    // that name, so it is never an agent. A kind we don't recognise (written by a newer version)
-    // falls through to the name heuristic, exactly like [`AuthorKind::from_repr`] mapping it to
-    // `None` — and so does a NULL kind, because `NULL IN (...)` is not true.
-    let is_agent = || {
-        format!(
-            "CASE WHEN author_kind IN ({kinds}) THEN author_kind = {agent} WHEN author IS NULL OR \
-             trim(author) = '' THEN 0 ELSE author IN ({names}) AND author <> {defaulted_expr} END",
-            kinds = AuthorKind::VARIANTS.iter().map(|kind| kind.as_u8()).join(", "),
-            agent = AuthorKind::Agent.as_u8(),
-            names = KNOWN_AGENTS.iter().map(quote).join(", "),
-        )
-    };
-
     let mut conditions = authors.iter().map(|author| match author {
-        AuthorPattern::AllUser => format!("NOT ({})", is_agent()),
-        AuthorPattern::AllAgent => is_agent(),
+        AuthorPattern::AllUser => format!("NOT ({})", is_agent_sql()),
+        AuthorPattern::AllAgent => is_agent_sql(),
         AuthorPattern::Name(name) => {
             format!("{author_expr} = {}", quote(name))
         }
@@ -367,11 +373,15 @@ struct RemovedRow {
 #[derive(Debug, Clone)]
 pub struct Sqlite {
     sqlite: CommonSqlite,
+    recent: Option<RecentStore>,
 }
 
 impl From<CommonSqlite> for Sqlite {
     fn from(value: CommonSqlite) -> Self {
-        Self { sqlite: value }
+        Self {
+            sqlite: value,
+            recent: None,
+        }
     }
 }
 
@@ -454,25 +464,39 @@ impl From<sqlx::migrate::MigrateError> for DbSetupError {
 }
 
 impl Sqlite {
+    /// The history connection pool, for the recent-history store beside this database.
+    pub(crate) fn pool(&self) -> &SqlitePool {
+        self.sqlite.pool()
+    }
+
     #[instrument(level = "trace", skip_all, fields(timeout = ?timeout), err)]
     pub async fn new(path: impl AsRef<OsStr>, timeout: Duration) -> eyre::Result<Self> {
         let path = path.as_ref();
         debug!("opening sqlite database at {path:?}");
+        let recent = RecentStore::beside_history(Path::new(path), timeout);
 
-        Self::from_builder(CommonSqlite::builder(path).access(Access::PreferReadWrite), timeout)
-            .await
+        Self::from_builder(
+            CommonSqlite::builder(path).access(Access::PreferReadWrite),
+            timeout,
+            Some(recent),
+        )
+        .await
     }
 
     pub async fn in_memory(timeout: Duration) -> eyre::Result<Self> {
-        Self::from_builder(CommonSqlite::builder_in_memory(), timeout).await
+        Self::from_builder(CommonSqlite::builder_in_memory(), timeout, None).await
     }
 
-    async fn from_builder(builder: SqliteBuilder<'_>, timeout: Duration) -> eyre::Result<Self> {
+    async fn from_builder(
+        builder: SqliteBuilder<'_>,
+        timeout: Duration,
+        recent: Option<RecentStore>,
+    ) -> eyre::Result<Self> {
         let sqlite = builder.timeout(timeout).regexp().open().await?;
 
         Self::setup_db(sqlite.pool()).await?;
 
-        Ok(Self { sqlite })
+        Ok(Self { sqlite, recent })
     }
 
     /// Close the underlying connection pool. Test-only: used to force query errors.
@@ -495,8 +519,92 @@ impl Sqlite {
         Ok(())
     }
 
+    async fn begin_recent_write(&self, generation: i64) -> Option<RecentWrite> {
+        let recent = self.recent.as_ref()?;
+        match recent.begin_write(generation - 1, generation).await {
+            Ok(write) => write,
+            Err(error) => {
+                debug!(%error, "recent-history write could not start; rebuilding after full history commits");
+                None
+            }
+        }
+    }
+
+    async fn finish_recent_write(&self, write: Option<RecentWrite>, result: Result<()>) {
+        if let Err(error) = result {
+            debug!(%error, "recent-history write failed; rebuilding from authoritative history");
+            self.request_recent_rebuild();
+            return;
+        }
+
+        match write {
+            Some(write) => match write.finish().await {
+                Ok(true) => {}
+                Ok(false) => {
+                    debug!("recent-history write was superseded; rebuilding");
+                    self.request_recent_rebuild();
+                }
+                Err(error) => {
+                    debug!(%error, "recent-history write failed; rebuilding from authoritative history");
+                    self.request_recent_rebuild();
+                }
+            },
+            None => self.request_recent_rebuild(),
+        }
+    }
+
+    fn request_recent_rebuild(&self) {
+        if let Some(recent) = &self.recent {
+            recent.request_rebuild(self.clone());
+        }
+    }
+
+    async fn recent_generation(&self) -> Result<i64> {
+        db::query_scalar("select generation from recent_store_generation where id = 1")
+            .fetch_one(self.sqlite.pool())
+            .await
+    }
+
+    async fn open_recent(&self) -> Option<(CommonSqlite, i64)> {
+        let store = self.recent.as_ref()?;
+        let generation = self.recent_generation().await.ok()?;
+        let readable = store.open_current(generation).await?;
+        Some((readable, generation))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recent_hits(&self) -> Option<usize> {
+        self.recent.as_ref().map(RecentStore::serves)
+    }
+
+    #[cfg(test)]
+    fn record_recent_serve(&self) {
+        if let Some(recent) = &self.recent {
+            recent.record_serve();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn rebuild_recent(&self) {
+        if let Some(recent) = &self.recent {
+            recent.rebuild(self.clone()).await.unwrap();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn join_background_rebuilds(&self) {
+        if let Some(recent) = &self.recent {
+            recent.join_background_rebuild().await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recent_exists(&self) -> Option<bool> {
+        self.recent.as_ref().map(RecentStore::exists)
+    }
+
     #[instrument(level = "trace", skip_all, fields(id = ?h.id), err)]
-    async fn save_raw(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, h: &History) -> Result<()> {
+    pub(crate) async fn save_raw(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, h: &History) -> Result<()> {
         db::query(
             "insert or ignore into history(
                 id, timestamp, duration, exit, command, cwd, session, hostname, author, intent,
@@ -527,7 +635,20 @@ impl Sqlite {
         debug!("saving history to sqlite");
         let mut tx = self.sqlite.pool().begin().await?;
         Self::save_raw(&mut tx, h).await?;
+        let generation = advance_generation(&mut tx).await?;
+        let mut recent_write = if h.deleted_at.is_some() {
+            None
+        } else {
+            self.begin_recent_write(generation).await
+        };
+        let recent_result = if let Some(write) = recent_write.as_mut() {
+            write.save(h).await
+        } else {
+            Ok(())
+        };
+
         tx.commit().await?;
+        self.finish_recent_write(recent_write, recent_result).await;
 
         Ok(())
     }
@@ -546,8 +667,12 @@ impl Sqlite {
             (self.sqlite.info().await.variable_number_limit() / HISTORY_INSERT_COLUMNS).max(1);
 
         let mut tx = self.sqlite.pool().begin().await?;
+        let generation = advance_generation(&mut tx).await?;
+        let mut recent_write = self.begin_recent_write(generation).await;
+        let mut recent_result: Result<()> = Ok(());
 
         while h.peek().is_some() {
+            let chunk: Vec<&History> = h.by_ref().take(rows_per_insert).collect();
             let mut builder = sqlx::QueryBuilder::new(
                 "insert or ignore into history(
                     id, timestamp, duration, exit, command, cwd, session, hostname, author, intent,
@@ -555,7 +680,7 @@ impl Sqlite {
                 ) ",
             );
 
-            builder.push_values(h.by_ref().take(rows_per_insert), |mut b, h| {
+            builder.push_values(chunk.iter().copied(), |mut b, h| {
                 b.push_bind(h.id)
                     .push_bind(i64::conv(h.timestamp.as_nanosecond()))
                     .push_bind(h.duration)
@@ -571,10 +696,21 @@ impl Sqlite {
                     .push_bind(h.author_kind.map(|kind| i64::from(kind.as_u8())));
             });
 
+            for entry in chunk {
+                if entry.deleted_at.is_some() {
+                    recent_write = None;
+                    recent_result = Ok(());
+                } else if recent_result.is_ok()
+                    && let Some(write) = recent_write.as_mut()
+                {
+                    recent_result = write.save(entry).await;
+                }
+            }
             builder.build().execute(&mut *tx).await?;
         }
 
         tx.commit().await?;
+        self.finish_recent_write(recent_write, recent_result).await;
 
         Ok(())
     }
@@ -597,7 +733,47 @@ impl Sqlite {
     pub async fn update(&self, h: &History) -> Result<()> {
         debug!("updating sqlite history");
 
-        db::query(
+        let mut tx = self.sqlite.pool().begin().await?;
+        let changed = Self::update_history_row(&mut tx, h).await? == 1;
+
+        // The projection is maintained incrementally. A row that stays a live user row has its
+        // cached copy updated in place, so command completions (exit, duration — the common
+        // case) never rebuild. Only a row that left the window, by being deleted or reclassified
+        // as an agent, requests a rebuild to restore the window's fullness.
+        let mut recent_write = None;
+        let mut recent_result: Result<()> = Ok(());
+        let mut left_window = false;
+        if changed {
+            let generation = advance_generation(&mut tx).await?;
+            left_window = h.deleted_at.is_some() || h.is_agent();
+            recent_write = self.begin_recent_write(generation).await;
+            if let Some(write) = recent_write.as_mut() {
+                recent_result = if left_window {
+                    write.delete(h.id).await.map(|_| ())
+                } else {
+                    write.apply_update(h).await
+                };
+            }
+        }
+        tx.commit().await?;
+        self.finish_recent_write(recent_write, recent_result).await;
+        if left_window {
+            self.request_recent_rebuild();
+        }
+
+        Ok(())
+    }
+
+    /// The row-update statement shared by the authoritative update and the recent-history
+    /// store's incremental maintenance, so a cached copy can never drift from its row. The
+    /// shell column is deliberately not set: update callers pass the row as loaded, and this
+    /// must not overwrite a shell a partial caller never carried.
+    #[instrument(level = "trace", skip_all, fields(id = ?h.id), err)]
+    pub(crate) async fn update_history_row(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        h: &History,
+    ) -> Result<u64> {
+        let result = db::query(
             "update history
                 set timestamp = ?2, duration = ?3, exit = ?4, command = ?5, cwd = ?6, session = \
              ?7, hostname = ?8, author = ?9, intent = ?10, deleted_at = ?11, author_kind = ?12
@@ -615,10 +791,10 @@ impl Sqlite {
         .bind(h.intent.as_deref())
         .bind(h.deleted_at.map(|t| i64::conv(t.as_nanosecond())))
         .bind(h.author_kind.map(|kind| i64::from(kind.as_u8())))
-        .execute(self.sqlite.pool())
+        .execute(&mut **tx)
         .await?;
 
-        Ok(())
+        Ok(result.rows_affected())
     }
 
     // make a unique list, that only shows the *newest* version of things
@@ -906,21 +1082,84 @@ impl Sqlite {
         // the entire table on every keystroke. The `(timestamp, id)` row-value
         // comparison both breaks timestamp ties (one row per command) and stays
         // a sargable range scan on the (command, timestamp) index.
-        let query = if filter_options.include_duplicates {
-            format!("SELECT {HISTORY_COLUMNS} FROM ({inner}) f ORDER BY f.timestamp {order}{tail}")
-        } else {
-            format!(
-                "SELECT {HISTORY_COLUMNS} FROM ({inner}) f WHERE NOT EXISTS ( SELECT 1 FROM \
-                 ({inner}) f2 WHERE f2.command = f.command AND (f2.timestamp, f2.id) > \
-                 (f.timestamp, f.id) ) ORDER BY f.timestamp {order}{tail}"
-            )
+        let build_query = |tail: &str| {
+            if filter_options.include_duplicates {
+                format!("SELECT {HISTORY_COLUMNS} FROM ({inner}) f ORDER BY f.timestamp {order}{tail}")
+            } else {
+                format!(
+                    "SELECT {HISTORY_COLUMNS} FROM ({inner}) f WHERE NOT EXISTS ( SELECT 1 FROM \
+                     ({inner}) f2 WHERE f2.command = f.command AND (f2.timestamp, f2.id) > \
+                     (f.timestamp, f.id) ) ORDER BY f.timestamp {order}{tail}"
+                )
+            }
         };
+        let query = build_query(&tail);
 
-        let mut query = db::query_as::<_, History>(sqlx::AssertSqlSafe(query));
-        for value in workspace_values.into_iter().flatten() {
-            query = query.bind(value);
+        // The projection holds only the newest rows eligible for ordinary user history, so it can
+        // answer a search only when the author filter selects exactly those rows; anything else —
+        // agent-inclusive, all authors, named authors — runs the full query.
+        let eligible_for_recent = filter_options.limit.is_some_and(|limit| limit > 0)
+            && filter_options.offset.is_none()
+            && !filter_options.reverse
+            && filter_options.authors == all_user_author_filter();
+        let recent = if eligible_for_recent {
+            self.open_recent().await
+        } else {
+            None
+        };
+        let mut needs_rebuild = eligible_for_recent && recent.is_none();
+        let mut results = None;
+
+        if let Some((recent, generation)) = recent {
+            // Fetch one row past the limit: a timestamp tie between the last row of the page
+            // and the row after it is ordered by SQLite's choice, which can differ between the
+            // projection and the full history, so the page is only served when every fetched
+            // timestamp differs from its neighbour.
+            let limit = filter_options.limit.unwrap_or_default();
+            let recent_tail = format!(" LIMIT {}", limit + 1);
+            let mut recent_query =
+                db::query_as::<_, History>(sqlx::AssertSqlSafe(build_query(&recent_tail)));
+            for value in workspace_values.iter().flatten() {
+                recent_query = recent_query.bind(value);
+            }
+
+            match recent_query.fetch_all(recent.pool()).await {
+                Ok(rows) => {
+                    let wanted = usize::try_from(limit).unwrap_or(usize::MAX);
+                    let complete_page = rows.len() >= wanted;
+                    let unique_timestamps =
+                        rows.windows(2).all(|pair| pair[0].timestamp != pair[1].timestamp);
+                    let still_current =
+                        self.recent_generation().await.is_ok_and(|current| current == generation);
+                    if complete_page && unique_timestamps && still_current {
+                        #[cfg(test)]
+                        self.record_recent_serve();
+                        results = Some(rows.into_iter().take(wanted).collect());
+                    } else if !still_current {
+                        needs_rebuild = true;
+                    }
+                }
+                Err(error) => {
+                    debug!(%error, "recent-history search failed; using full history");
+                    needs_rebuild = true;
+                }
+            }
         }
-        let res = query.fetch_all(self.sqlite.pool()).await?;
+
+        let res = match results {
+            Some(rows) => rows,
+            None => {
+                let mut query = db::query_as::<_, History>(sqlx::AssertSqlSafe(query));
+                for value in workspace_values.iter().flatten() {
+                    query = query.bind(value);
+                }
+                let rows = query.fetch_all(self.sqlite.pool()).await?;
+                if needs_rebuild {
+                    self.request_recent_rebuild();
+                }
+                rows
+            }
+        };
 
         Ok(ordering::reorder_fuzzy(search_mode, &ranking_query(orig_query), res))
     }
@@ -979,6 +1218,51 @@ impl Sqlite {
             .await?;
 
         Ok(res)
+    }
+
+    /// Load these history entries by ID, preferring the recent store when every ID is present.
+    ///
+    /// The result order is the database's; callers that need another order reorder it themselves.
+    pub async fn load_by_ids(&self, ids: &[HistoryId]) -> Result<Vec<History>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let placeholders = (0..ids.len()).map(|_| "?").collect::<Vec<_>>().join(", ");
+        let sql = format!("select {HISTORY_COLUMNS} from history where id in ({placeholders})");
+        let make_query = || {
+            let mut query = db::query_as::<_, History>(sqlx::AssertSqlSafe(sql.clone()));
+            for id in ids {
+                query = query.bind(*id);
+            }
+            query
+        };
+
+        if let Some((recent, generation)) = self.open_recent().await {
+            match make_query().fetch_all(recent.pool()).await {
+                Ok(rows) if rows.len() == ids.len() => {
+                    if self.recent_generation().await.is_ok_and(|current| current == generation) {
+                        #[cfg(test)]
+                        self.record_recent_serve();
+                        return Ok(rows);
+                    }
+                    let rows = make_query().fetch_all(self.sqlite.pool()).await?;
+                    self.request_recent_rebuild();
+                    return Ok(rows);
+                }
+                Ok(_) => return make_query().fetch_all(self.sqlite.pool()).await,
+                Err(error) => {
+                    debug!(%error, "recent-history hydration failed; using full history");
+                    let rows = make_query().fetch_all(self.sqlite.pool()).await?;
+                    self.request_recent_rebuild();
+                    return Ok(rows);
+                }
+            }
+        }
+
+        let rows = make_query().fetch_all(self.sqlite.pool()).await?;
+        self.request_recent_rebuild();
+        Ok(rows)
     }
 
     /// A bounded window of undeduplicated occurrences of this exact command.
@@ -1191,6 +1475,10 @@ impl Sqlite {
         let ids_per_delete = self.sqlite.info().await.variable_number_limit().max(1);
 
         let mut tx = self.sqlite.pool().begin().await?;
+        let generation = advance_generation(&mut tx).await?;
+        let mut recent_write = self.begin_recent_write(generation).await;
+        let mut recent_result: Result<()> = Ok(());
+        let mut recent_deleted = 0;
 
         while ids.peek().is_some() {
             let mut builder = sqlx::QueryBuilder::new("delete from history where id in (");
@@ -1200,19 +1488,34 @@ impl Sqlite {
             }
             builder.push(") returning id, command, deleted_at is null as live");
 
+            let mut removed: Vec<RemovedRow> = Vec::new();
             builder
                 .build_query_as::<RemovedRow>()
                 .fetch(&mut *tx)
                 .try_for_each(|row| {
-                    if row.live {
-                        deleted.add(row.id, row.command);
-                    }
+                    removed.push(row);
                     future::ready(Ok(()))
                 })
                 .await?;
+
+            for row in removed {
+                if row.live {
+                    deleted.add(row.id, row.command);
+                }
+                if let Some(write) = recent_write.as_mut() {
+                    match write.delete(row.id).await {
+                        Ok(count) => recent_deleted += count,
+                        Err(error) => recent_result = Err(error),
+                    }
+                }
+            }
         }
 
         tx.commit().await?;
+        self.finish_recent_write(recent_write, recent_result).await;
+        if recent_deleted > 0 {
+            self.request_recent_rebuild();
+        }
 
         Ok(deleted)
     }

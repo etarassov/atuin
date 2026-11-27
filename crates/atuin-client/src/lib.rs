@@ -26,6 +26,7 @@ pub mod ordering;
 pub mod packfile;
 pub mod plugin;
 pub mod record;
+mod recent_store;
 pub mod settings;
 pub mod theme;
 pub mod tui;
