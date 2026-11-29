@@ -604,8 +604,11 @@ impl Sqlite {
     }
 
     #[instrument(level = "trace", skip_all, fields(id = ?h.id), err)]
-    pub(crate) async fn save_raw(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, h: &History) -> Result<()> {
-        db::query(
+    pub(crate) async fn save_raw(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        h: &History,
+    ) -> Result<u64> {
+        let result = db::query(
             "insert or ignore into history(
                 id, timestamp, duration, exit, command, cwd, session, hostname, author, intent,
                 deleted_at, shell, author_kind
@@ -627,7 +630,7 @@ impl Sqlite {
         .execute(&mut **tx)
         .await?;
 
-        Ok(())
+        Ok(result.rows_affected())
     }
 
     #[instrument(level = "trace", skip_all, fields(id = ?h.id), err)]
@@ -1084,7 +1087,9 @@ impl Sqlite {
         // a sargable range scan on the (command, timestamp) index.
         let build_query = |tail: &str| {
             if filter_options.include_duplicates {
-                format!("SELECT {HISTORY_COLUMNS} FROM ({inner}) f ORDER BY f.timestamp {order}{tail}")
+                format!(
+                    "SELECT {HISTORY_COLUMNS} FROM ({inner}) f ORDER BY f.timestamp {order}{tail}"
+                )
             } else {
                 format!(
                     "SELECT {HISTORY_COLUMNS} FROM ({inner}) f WHERE NOT EXISTS ( SELECT 1 FROM \

@@ -2082,7 +2082,8 @@ pub async fn history(
         if start_history_count {
             start_history_count = false;
             let count_db = db.clone();
-            history_count = Some(tokio::spawn(async move { count_db.history_count(false).await }).fuse());
+            history_count =
+                Some(tokio::spawn(async move { count_db.history_count(false).await }).fuse());
         }
 
         if let Some(whats_new) = &mut app.whats_new

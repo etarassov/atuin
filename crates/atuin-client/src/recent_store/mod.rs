@@ -10,6 +10,7 @@ use atuin_common::db::sqlite::{Access, Journaling, Sqlite as CommonSqlite};
 use easy_cast::Conv;
 use parking_lot::Mutex;
 use sqlx::Result;
+use sqlx::sqlite::SqliteSynchronous;
 use tokio::task::JoinHandle;
 use tracing::{debug, instrument, warn};
 use uuid::Uuid;
@@ -22,7 +23,7 @@ const PAGE_SIZE: usize = 1_000;
 const FILENAME: &str = "recent.db";
 
 #[derive(Debug, Clone)]
-pub(crate) struct RecentStore {
+pub struct RecentStore {
     path: PathBuf,
     timeout: Duration,
     rebuilding: Arc<AtomicBool>,
@@ -31,6 +32,12 @@ pub(crate) struct RecentStore {
     /// cost more than the write itself, so one pool is kept and reopened after a rebuild
     /// replaces the file underneath it.
     write_pool: Arc<tokio::sync::Mutex<Option<CommonSqlite>>>,
+    /// The cached read connection to the projection. Opening a pool per query costs more
+    /// than the query itself, so one pool is kept and reopened whenever the stored
+    /// generation stops matching, which is also how a reader notices the file was replaced
+    /// by a rebuild: the old file keeps its old generation, the replacement carries the new
+    /// one, and a mismatch makes the next read open the published file.
+    read_pool: Arc<tokio::sync::Mutex<Option<CommonSqlite>>>,
     #[cfg(test)]
     hits: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -43,6 +50,7 @@ impl RecentStore {
             rebuilding: Arc::new(AtomicBool::new(false)),
             pending: Arc::new(Mutex::new(None)),
             write_pool: Arc::new(tokio::sync::Mutex::new(None)),
+            read_pool: Arc::new(tokio::sync::Mutex::new(None)),
             #[cfg(test)]
             hits: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
@@ -54,6 +62,18 @@ impl RecentStore {
             return None;
         }
 
+        let cached = self.read_pool.lock().await.clone();
+        if let Some(database) = cached {
+            match stored_generation(&database).await {
+                Ok(Some(found)) if found == generation => return Some(database),
+                _ => {
+                    // The cached pool no longer matches. A rebuild replaced the file, so
+                    // drop the pool and read the published file before falling back.
+                    *self.read_pool.lock().await = None;
+                }
+            }
+        }
+
         let database = match self.open_read_only().await {
             Ok(database) => database,
             Err(error) => {
@@ -62,14 +82,11 @@ impl RecentStore {
             }
         };
 
-        let current = db::query_scalar::<sqlx::Sqlite, i64>(
-            "select generation from recent_store_state where id = 1 and ready = 1",
-        )
-        .fetch_optional(database.pool())
-        .await;
-
-        match current {
-            Ok(Some(found)) if found == generation => Some(database),
+        match stored_generation(&database).await {
+            Ok(Some(found)) if found == generation => {
+                *self.read_pool.lock().await = Some(database.clone());
+                Some(database)
+            }
             Ok(_) => {
                 debug!("recent-history store is not ready; using full history");
                 None
@@ -137,19 +154,25 @@ impl RecentStore {
             return Ok(None);
         }
 
-        let mut cached = self.write_pool.lock().await;
-        if cached.is_none() {
-            // The projection is published in delete-journal mode; opening it the same way keeps
-            // the file from flipping between journal modes on every write cycle.
-            let database = CommonSqlite::builder(self.path.as_os_str())
-                .access(Access::ReadWrite)
-                .journal(Some(Journaling::Delete))
-                .timeout(self.timeout)
-                .open()
-                .await?;
-            *cached = Some(database);
-        }
-        let database = cached.clone().expect("the pool was just opened or cached");
+        let database = {
+            let mut cached = self.write_pool.lock().await;
+            if cached.is_none() {
+                // The projection is published in delete-journal mode; opening it the same way
+                // keeps the file from flipping between journal modes on every write cycle. Its
+                // commits skip fsyncs: the projection is a derived cache, so a torn file after
+                // a crash is caught by the generation check or the open itself and healed by a
+                // rebuild.
+                let opened = CommonSqlite::builder(self.path.as_os_str())
+                    .access(Access::ReadWrite)
+                    .journal(Some(Journaling::Delete))
+                    .synchronous(SqliteSynchronous::Off)
+                    .timeout(self.timeout)
+                    .open()
+                    .await?;
+                *cached = Some(opened);
+            }
+            cached.clone().expect("the pool was just opened or cached")
+        };
 
         let mut transaction = database.pool().begin().await?;
         let generation = db::query_scalar::<sqlx::Sqlite, i64>(
@@ -167,6 +190,7 @@ impl RecentStore {
             transaction: Some(transaction),
             new_generation,
             previous_generation,
+            inserted: false,
         }))
     }
 
@@ -185,6 +209,7 @@ impl RecentStore {
         let temporary = TemporaryDatabase::new(&self.path);
         let recent = CommonSqlite::builder(temporary.path.as_os_str())
             .journal(Some(Journaling::Delete))
+            .synchronous(SqliteSynchronous::Off)
             .timeout(self.timeout)
             .open()
             .await?;
@@ -242,6 +267,14 @@ impl RecentStore {
         }
         drop(cached);
 
+        // The cached read pool is dropped for the same reason: a mismatching generation makes
+        // the next reader reopen the published file, but closing here avoids that detour.
+        let mut cached_reader = self.read_pool.lock().await;
+        if let Some(database) = cached_reader.take() {
+            database.pool().close().await;
+        }
+        drop(cached_reader);
+
         debug!(copied, generation, boundary_clear, "publishing recent-history store");
         temporary.publish(&self.path).await?;
         Ok(())
@@ -253,10 +286,13 @@ impl RecentStore {
     }
 }
 
-pub(crate) struct RecentWrite {
+pub struct RecentWrite {
     transaction: Option<sqlx::Transaction<'static, sqlx::Sqlite>>,
     new_generation: i64,
     previous_generation: i64,
+    /// Whether this write inserted a row into the projection. Only an insert can grow it past
+    /// capacity, so only an insert needs the trimming delete in `finish`.
+    inserted: bool,
 }
 
 impl RecentWrite {
@@ -267,7 +303,8 @@ impl RecentWrite {
         if entry.is_agent() {
             return Ok(());
         }
-        Sqlite::save_raw(self.transaction(), entry).await
+        self.inserted |= Sqlite::save_raw(self.transaction(), entry).await? > 0;
+        Ok(())
     }
 
     pub(crate) async fn delete(&mut self, id: HistoryId) -> Result<u64> {
@@ -287,15 +324,19 @@ impl RecentWrite {
 
     /// Commit only if no other process has advanced the projection while this write ran.
     pub(crate) async fn finish(mut self) -> Result<bool> {
-        db::query(
-            "delete from history where (timestamp, id) < (
-                select timestamp, id from history order by timestamp desc, id desc
-                limit 1 offset ?1
-            )",
-        )
-        .bind(i64::try_from(CAPACITY - 1).expect("capacity fits in i64"))
-        .execute(&mut **self.transaction())
-        .await?;
+        // Updates and deletes cannot push the projection past capacity, so the trimming
+        // delete runs only when this write inserted a row.
+        if self.inserted {
+            db::query(
+                "delete from history where (timestamp, id) < (
+                    select timestamp, id from history order by timestamp desc, id desc
+                    limit 1 offset ?1
+                )",
+            )
+            .bind(i64::try_from(CAPACITY - 1).expect("capacity fits in i64"))
+            .execute(&mut **self.transaction())
+            .await?;
+        }
 
         let result = db::query(
             "update recent_store_state set generation = ?1 where id = 1 and generation = ?2",
@@ -318,13 +359,23 @@ impl RecentWrite {
 }
 
 /// Advance the authoritative generation in the same transaction as its history mutation.
-pub(crate) async fn advance_generation(
+pub async fn advance_generation(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
 ) -> Result<i64> {
     db::query_scalar(
-        "update recent_store_generation set generation = generation + 1 where id = 1 returning generation",
+        "update recent_store_generation set generation = generation + 1 where id = 1 returning \
+         generation",
     )
     .fetch_one(&mut **transaction)
+    .await
+}
+
+/// The generation of the complete snapshot a connection sees, or None when it is not ready.
+async fn stored_generation(database: &CommonSqlite) -> Result<Option<i64>> {
+    db::query_scalar::<sqlx::Sqlite, i64>(
+        "select generation from recent_store_state where id = 1 and ready = 1",
+    )
+    .fetch_optional(database.pool())
     .await
 }
 
@@ -440,12 +491,7 @@ mod tests {
     }
 
     fn entry(command: &str, timestamp: Timestamp) -> History {
-        History::import()
-            .timestamp(timestamp)
-            .command(command)
-            .cwd("/tmp")
-            .build()
-            .into()
+        History::import().timestamp(timestamp).command(command).cwd("/tmp").build().into()
     }
 
     /// A row the author classification marks as an agent command, shaped like the entries in
@@ -490,18 +536,12 @@ mod tests {
         offset: Option<i64>,
         authors: OrFilter<&[AuthorPattern]>,
     ) -> Vec<String> {
-        db.search(
-            DbSearchMode::FullText,
-            FilterMode::Global,
-            &test_context(),
-            query,
-            OptFilters {
-                limit: Some(limit),
-                offset,
-                authors,
-                ..Default::default()
-            },
-        )
+        db.search(DbSearchMode::FullText, FilterMode::Global, &test_context(), query, OptFilters {
+            limit: Some(limit),
+            offset,
+            authors,
+            ..Default::default()
+        })
         .await
         .unwrap()
         .into_iter()
@@ -523,7 +563,6 @@ mod tests {
         jiff::SignedDuration::from_secs(count)
     }
 
-
     #[rstest]
     #[tokio::test]
     async fn recent_store_serves_the_same_first_page_as_full_history() {
@@ -541,7 +580,10 @@ mod tests {
         assert_eq!(expected.len(), 10);
         let found: Vec<String> = ids(&db, "", 10).await;
         assert_eq!(found, expected);
-        assert!(db.recent_hits().is_some_and(|count| count >= 1), "the recent store never served the page");
+        assert!(
+            db.recent_hits().is_some_and(|count| count >= 1),
+            "the recent store never served the page"
+        );
     }
 
     #[rstest]
@@ -551,7 +593,11 @@ mod tests {
         let db = file_db(&dir).await;
         let start = Timestamp::UNIX_EPOCH;
         for i in 0..30 {
-            let command = if i % 3 == 0 { "cargo build".to_string() } else { format!("cmd {i}") };
+            let command = if i % 3 == 0 {
+                "cargo build".to_string()
+            } else {
+                format!("cmd {i}")
+            };
             db.save(&entry(&command, start + seconds(i64::from(i) + 1))).await.unwrap();
         }
         db.join_background_rebuilds().await;
@@ -588,7 +634,11 @@ mod tests {
         assert_eq!(expected.len(), 3);
         let found: Vec<String> = ids(&db, "", 3).await;
         assert_eq!(found, expected);
-        assert_eq!(db.recent_hits(), Some(0), "a page with equal timestamps was served from the recent store");
+        assert_eq!(
+            db.recent_hits(),
+            Some(0),
+            "a page with equal timestamps was served from the recent store"
+        );
     }
 
     #[rstest]
@@ -692,7 +742,10 @@ mod tests {
         db.rebuild_recent().await;
         let warm: Vec<String> = ids(&db, "", 5).await;
         assert_eq!(warm, cold);
-        assert!(db.recent_hits().is_some_and(|count| count >= 1), "the warm search never served from the recent store");
+        assert!(
+            db.recent_hits().is_some_and(|count| count >= 1),
+            "the warm search never served from the recent store"
+        );
     }
 
     #[rstest]
@@ -779,7 +832,8 @@ mod tests {
         let db = file_db(&dir).await;
         let start = Timestamp::UNIX_EPOCH;
 
-        let users = (0..200).map(|i| entry(&format!("user-cmd-{i}"), start + seconds(i64::from(i) + 1)));
+        let users =
+            (0..200).map(|i| entry(&format!("user-cmd-{i}"), start + seconds(i64::from(i) + 1)));
         let agents = (0..9_850)
             .map(|i| agent_entry(&format!("agent-cmd-{i}"), start + seconds(1_000 + i64::from(i))));
         insert_raw(&db, users.chain(agents)).await;
