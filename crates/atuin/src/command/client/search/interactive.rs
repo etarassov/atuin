@@ -1990,11 +1990,10 @@ pub async fn history(
     .fuse();
     tokio::pin!(update_needed);
 
-    // Counting history is a full table scan, which can take a while on a large,
-    // cold database - don't hold up the first frame for it.
-    let count_db = db.clone();
-    let history_count = tokio::spawn(async move { count_db.history_count(false).await }).fuse();
-    tokio::pin!(history_count);
+    // Counting all live rows can take a while on a large, cold database. Start
+    // the count after the first populated frame rather than competing with it.
+    let mut history_count = None;
+    let mut start_history_count = true;
 
     let initial_context = current_context(settings).await?;
     let search_mode_state = SearchModeState::new(settings);
@@ -2079,6 +2078,13 @@ pub async fn history(
         terminal.draw(|f| {
             app.draw(f, &results, stats.as_ref(), inspecting.as_ref(), settings, theme, popup_mode);
         })?;
+
+        if start_history_count {
+            start_history_count = false;
+            let count_db = db.clone();
+            history_count =
+                Some(tokio::spawn(async move { count_db.history_count(false).await }).fuse());
+        }
 
         if let Some(whats_new) = &mut app.whats_new
             && let Some(write) = whats_new.record_if_drawn(settings)
@@ -2223,8 +2229,13 @@ pub async fn history(
                 // The update check is a nice-to-have feature, not critical
                 app.update_needed = update_needed.ok().flatten();
             }
-            history_count = &mut history_count => {
-                app.history_count = history_count.ok().and_then(Result::ok);
+            loaded = async {
+                match history_count.as_mut() {
+                    Some(task) => task.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                app.history_count = loaded.ok().and_then(Result::ok);
             }
         }
 

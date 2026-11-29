@@ -25,6 +25,7 @@ pub mod meta;
 pub mod ordering;
 pub mod packfile;
 pub mod plugin;
+mod recent_store;
 pub mod record;
 pub mod settings;
 pub mod theme;
