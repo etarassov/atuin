@@ -52,24 +52,37 @@ fi
 
 channel="$(sed -n 's/^channel = "\([^"]*\)".*/\1/p' "$BUILD_DIR/rust-toolchain.toml")"
 [[ -n "$channel" ]] || { echo "no Rust channel in $BUILD_DIR/rust-toolchain.toml" >&2; exit 1; }
-cargo=()
+CARGO_BIN="${CARGO_HOME:-$HOME/.cargo}/bin"
+use_mise=0
 if [[ -n "${ATUIN_USE_MISE:-}" ]] || command -v mise >/dev/null; then
     # A mise shim may exist without a configured default Rust version. Invoke
     # the checkout's exact pinned toolchain explicitly instead of that shim.
     mise install "rust@$channel"
-    cargo=(mise exec "rust@$channel" --)
-elif [[ -f "$HOME/.rustup/settings.toml" || -n "${RUSTUP_HOME:-}" ]]; then
-    # rustup reads rust-toolchain.toml in the checkout, downloading the pinned toolchain itself.
-    :
-elif ! command -v cargo >/dev/null; then
-    echo "installing rustup into $HOME/.cargo (user-only, no system changes)" >&2
-    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
-        sh -s -- -y --profile minimal --default-toolchain none --no-modify-path
+    use_mise=1
+else
+    # rustup installs cargo into $CARGO_BIN, which a non-login shell often lacks on its path.
+    [[ -d "$CARGO_BIN" ]] && export PATH="$CARGO_BIN:$PATH"
+    if ! command -v rustup >/dev/null && ! command -v cargo >/dev/null; then
+        echo "installing rustup into $CARGO_BIN (user-only, no system changes)" >&2
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+            sh -s -- -y --profile minimal --default-toolchain none --no-modify-path
+        export PATH="$CARGO_BIN:$PATH"
+    fi
+    if command -v rustup >/dev/null; then
+        # Install the pinned toolchain explicitly because some rustup versions
+        # do not install it on demand from rust-toolchain.toml.
+        rustup toolchain install "$channel" --profile minimal
+    fi
 fi
 
 cd "$BUILD_DIR"
 export CARGO_TARGET_DIR="$TARGET_DIR"
-"${cargo[@]}" cargo build --locked -p atuin --profile dist
+# macOS ships bash 3.2, which treats an empty "${array[@]}" as unbound under set -u.
+if [[ "$use_mise" == 1 ]]; then
+    mise exec "rust@$channel" -- cargo build --locked -p atuin --profile dist
+else
+    cargo build --locked -p atuin --profile dist
+fi
 "$TARGET_DIR/dist/atuin" --version
 
 daemon_running=0
