@@ -1,3 +1,20 @@
+## Install this fork from source
+
+Copy and paste this command on a new Linux or macOS machine:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/etarassov/atuin/main/scripts/install-fork-atuin.sh | bash -s
+```
+
+It downloads this fork, builds it, and installs `atuin` into `~/.local/bin`. If that directory is not already on your path, add it to your shell profile and reload your shell:
+
+```sh
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.profile
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+After installation, open the interactive search once (`Ctrl-R`) to finish building the recent-history cache. Do not run older Atuin binaries against a history database opened by this version.
+
 <p align="center">
  <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://github.com/atuinsh/atuin/assets/53315310/13216a1d-1ac0-4c99-b0eb-d88290fe0efd">
